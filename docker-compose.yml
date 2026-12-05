@@ -1,0 +1,13 @@
+services:
+  qc-web:
+    build: .
+    image: line-scan-qc:latest
+    container_name: line-scan-qc
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/plans', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5

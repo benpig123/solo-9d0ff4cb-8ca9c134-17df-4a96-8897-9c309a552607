@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>线扫相机质检试跑页</title>
+  <style>
+    :root {
+      --bd: #d0d7de;
+      --bg: #f6f8fa;
+      --ok: #1a7f37;
+      --warn: #9a6700;
+      --err: #cf222e;
+      --blue: #0969da;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 14px/1.6 -apple-system, "Segoe UI", "PingFang SC",
+        "Microsoft YaHei", sans-serif;
+      color: #1f2328;
+      background: var(--bg);
+    }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 24px 20px 48px; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    p.sub { margin: 0 0 20px; color: #57606a; }
+    .card {
+      background: #fff;
+      border: 1px solid var(--bd);
+      border-radius: 8px;
+      padding: 16px 18px;
+      margin-bottom: 16px;
+    }
+    .card h2 { font-size: 15px; margin: 0 0 12px; }
+    label { display: block; font-weight: 600; margin: 10px 0 4px; }
+    textarea, input[type="number"] {
+      width: 100%;
+      padding: 8px 10px;
+      border: 1px solid var(--bd);
+      border-radius: 6px;
+      font: inherit;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    textarea { min-height: 72px; resize: vertical; }
+    .row { display: flex; gap: 14px; flex-wrap: wrap; }
+    .row > div { flex: 1 1 120px; }
+    .checks { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+    .checks label { font-weight: 400; display: flex; gap: 6px; align-items: center; margin: 0; }
+    button {
+      margin-top: 14px;
+      padding: 8px 18px;
+      border: 1px solid rgba(31,35,40,.15);
+      border-radius: 6px;
+      background: var(--blue);
+      color: #fff;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.secondary { background: #f6f8fa; color: #1f2328; }
+    button:disabled { opacity: .55; cursor: wait; }
+    .hint { color: #57606a; font-size: 12px; font-weight: 400; margin-top: 2px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .badge.created { background: #dafbe1; color: var(--ok); }
+    .badge.reused  { background: #ddf4ff; color: var(--blue); }
+    .badge.fallback { background: #ffebe9; color: var(--err); }
+    .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
+    .kv dt { color: #57606a; }
+    .kv dd { margin: 0; font-family: ui-monospace, Menlo, monospace; }
+    .means {
+      margin-top: 10px;
+      padding: 10px 12px;
+      background: #f6f8fa;
+      border-radius: 6px;
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 12.5px;
+      word-break: break-all;
+      max-height: 140px;
+      overflow: auto;
+    }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+    th, td { border: 1px solid var(--bd); padding: 6px 10px; text-align: left; }
+    th { background: #f6f8fa; }
+    .errbox {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 6px;
+      background: #ffebe9;
+      color: var(--err);
+      display: none;
+    }
+    code { background: #eff1f3; padding: 1px 5px; border-radius: 4px; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <h1>线扫相机质检试跑页</h1>
+  <p class="sub">
+    逐点取自身与左右邻点的均值（两端只算实际存在的像素），低于阈值的位置判为缺陷。
+    取样计划按行长度缓存复用，并支持相近长度共用与生成失败回退直算。
+  </p>
+
+  <div class="card">
+    <h2>质检输入</h2>
+    <label for="pixels">一行像素值（逗号或空白分隔）</label>
+    <textarea id="pixels" placeholder="例如：200, 180, 90, 160, 170, 50, 190">200, 180, 90, 160, 170, 50, 190</textarea>
+    <div class="row">
+      <div>
+        <label for="threshold">阈值</label>
+        <input id="threshold" type="number" step="any" value="120">
+      </div>
+      <div>
+        <label for="tolerance">相近长度共用容差（像素）</label>
+        <input id="tolerance" type="number" min="0" step="1" value="{{ settings.share_tolerance }}">
+        <div class="hint">0 = 仅相同长度复用；例如 2 时 n 可共用长度 ≤ n+2 的计划</div>
+      </div>
+    </div>
+
+    <h2 style="margin-top:16px;">模拟控制（仅本次请求，不改变全局设置）</h2>
+    <div class="row">
+      <div>
+        <label for="delay">计划生成延迟（毫秒）</label>
+        <input id="delay" type="number" min="0" step="1" placeholder="留空则用全局设置 {{ settings.delay_ms }}">
+      </div>
+    </div>
+    <div class="checks">
+      <label><input id="fail" type="checkbox"> 模拟本次计划生成失败（仅对需要新建计划的请求生效）</label>
+    </div>
+    <button id="run">开始质检</button>
+    <button id="reset" class="secondary" type="button">清空计划与统计</button>
+  </div>
+
+  <div class="card" id="resultCard" style="display:none;">
+    <h2>质检结果</h2>
+    <div id="errbox" class="errbox"></div>
+    <div id="result"></div>
+  </div>
+
+  <div class="card">
+    <h2>注册表状态</h2>
+    <div id="plans"></div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const STATUS_TEXT = {created: "新建", reused: "复用", fallback: "回退直算"};
+
+async function postJSON(url, body) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  });
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+  return data;
+}
+
+function parsePixels(text) {
+  const parts = text.split(/[\s,]+/).filter(Boolean);
+  if (!parts.length) throw new Error("请输入至少一个像素值");
+  return parts.map((v) => {
+    const n = Number(v);
+    if (!Number.isFinite(n)) throw new Error("无法解析的像素值：" + v);
+    return n;
+  });
+}
+
+function renderResult(r) {
+  const sharedNote = r.shared
+    ? `（与长度 <code>${r.base_length}</code> 的计划共用）`
+    : (r.base_length != null ? `（基准长度 ${r.base_length}）` : "");
+  const defects = r.defect_count
+    ? r.defects.join(", ")
+    : "无";
+  $("result").innerHTML = `
+    <dl class="kv">
+      <dt>计划状态</dt><dd><span class="badge ${r.plan_status}">${STATUS_TEXT[r.plan_status]}</span> ${sharedNote}</dd>
+      <dt>缺陷位置</dt><dd style="color:${r.defect_count ? "#cf222e" : "#1a7f37"};font-weight:600">[${defects}]（共 ${r.defect_count} 个，0 基下标）</dd>
+      <dt>实算窗口数</dt><dd>${r.window_count} = 计划窗口 ${r.plan_windows} + 直算窗口 ${r.direct_windows}</dd>
+      <dt>行长度 / 阈值</dt><dd>${r.length} / ${r.threshold}</dd>
+    </dl>
+    <div class="means">各点窗口均值：[${r.means.join(", ")}]</div>`;
+}
+
+async function refreshPlans() {
+  const s = await (await fetch("/api/plans")).json();
+  const st = s.stats;
+  $("plans").innerHTML = `
+    <dl class="kv">
+      <dt>全局设置</dt><dd>延迟 ${s.settings.delay_ms} ms ｜ 模拟失败 ${s.settings.fail ? "开" : "关"} ｜ 容差 ${s.settings.share_tolerance}</dd>
+      <dt>已缓存计划</dt><dd>${s.plan_lengths.length ? "长度 " + s.plan_lengths.join(", ") : "（空）"}</dd>
+      <dt>生成中</dt><dd>${s.inflight_lengths.length ? "长度 " + s.inflight_lengths.join(", ") : "无"}</dd>
+      <dt>统计</dt><dd>新建 ${st.created} ｜ 精确复用 ${st.reused_exact} ｜ 相近共用 ${st.reused_shared} ｜ 回退直算 ${st.fallback} ｜ 生成失败 ${st.generations_failed}</dd>
+    </dl>`;
+}
+
+$("run").addEventListener("click", async () => {
+  const btn = $("run");
+  btn.disabled = true;
+  $("errbox").style.display = "none";
+  try {
+    const body = {
+      pixels: parsePixels($("pixels").value),
+      threshold: Number($("threshold").value),
+      share_tolerance: Number($("tolerance").value),
+    };
+    const delay = $("delay").value.trim();
+    if (delay !== "") body.delay_ms = Number(delay);
+    if ($("fail").checked) body.fail = true;
+
+    const r = await postJSON("/api/inspect", body);
+    $("resultCard").style.display = "block";
+    renderResult(r);
+  } catch (e) {
+    $("resultCard").style.display = "block";
+    $("result").innerHTML = "";
+    $("errbox").textContent = "请求失败：" + e.message;
+    $("errbox").style.display = "block";
+  } finally {
+    btn.disabled = false;
+    refreshPlans();
+  }
+});
+
+$("reset").addEventListener("click", async () => {
+  await postJSON("/api/reset", {});
+  $("resultCard").style.display = "none";
+  refreshPlans();
+});
+
+refreshPlans();
+</script>
+</body>
+</html>
