@@ -19,6 +19,14 @@
 - 已有可用计划（精确命中或容差共用）的请求不加等待、照常完成；
 - 模拟生成失败时，等待该计划的所有请求回退为 NumPy 直接计算，
   已缓存的其他计划不受影响、继续可用。
+
+工作区额度（app.budget.WorkspaceBudget）
+----------------------------------------
+计划路径与回退直算共用一份字节额度，只计暂存三点像素的
+float64 NumPy 数组（每行 24 字节）。单条线领不下整段时按批
+领用、分批算完再归还；计算或报错都由上下文管理器保证归还。
+额度被占满时调用方阻塞，存在等待者时每轮最多放行一行，余量
+够一条短线先拿到额度时，短线可在长线分批等待期间开算。
 """
 
 from __future__ import annotations
@@ -29,10 +37,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .budget import BYTES_PER_ROW, UnlimitedBudget, WorkspaceBudget
+
 # 计划状态：新建 / 复用 / 回退（直接计算）
 STATUS_CREATED = "created"
 STATUS_REUSED = "reused"
 STATUS_FALLBACK = "fallback"
+
+# 测试与函数级直连用的无限额度（不阻塞、不分批）
+_UNLIMITED = UnlimitedBudget()
 
 
 @dataclass(frozen=True)
@@ -63,51 +76,113 @@ def build_plan(length: int) -> Plan:
 
 
 def direct_means(x: np.ndarray) -> np.ndarray:
-    """无计划时的 NumPy 直接计算（回退路径）。"""
+    """无计划时的 NumPy 直接计算（回退路径，无限额度兼容封装）。"""
+    means, _batches = direct_means_batched(x, _UNLIMITED)
+    return means
+
+
+def direct_means_batched(
+    x: np.ndarray, budget: WorkspaceBudget
+) -> tuple[np.ndarray, int]:
+    """直算路径的分批实现。
+
+    内部三点窗口按批把 (x[k-1], x[k], x[k+1]) 叠成 (b, 3) 的
+    float64 暂存数组——这是唯一计入工作区额度的数组；首尾两个
+    边界窗口只有两点、且为标量级表达式，不占用工作区额度。
+    返回 (均值数组, 批次数)。
+    """
     n = x.size
     if n == 1:
-        return x.astype(np.float64).copy()
+        return x.astype(np.float64).copy(), 0
     if n == 2:
-        return np.array([x.mean(), x.mean()], dtype=np.float64)
-    # 内部点：x[i-1], x[i], x[i+1] 三组切片堆叠后逐行求均值
-    interior = np.stack((x[:-2], x[1:-1], x[2:]), axis=1).mean(axis=1)
-    return np.concatenate(
-        ([x[:2].mean()], interior, [x[-2:].mean()])
-    )
+        return np.array([x.mean(), x.mean()], dtype=np.float64), 0
+
+    means = np.empty(n, dtype=np.float64)
+    means[0] = x[:2].mean()
+    means[-1] = x[-2:].mean()
+
+    interior_count = n - 2
+    done = 0
+    batches = 0
+    while done < interior_count:
+        # 本批覆盖内部点 1+done .. 1+done+b-1，窗口需要的像素切片
+        # 为 [done, done+b+2)，三切片堆叠后形状 (b, 3)
+        with budget.lease_rows(interior_count - done, reacquire=batches > 0) as b:
+            end = done + b
+            triples = np.stack(
+                (x[done:end], x[done + 1 : end + 1], x[done + 2 : end + 2]),
+                axis=1,
+            )
+            assert triples.nbytes == b * BYTES_PER_ROW
+            means[done + 1 : end + 1] = triples.mean(axis=1)
+            done = end
+            batches += 1
+    return means, batches
 
 
-def plan_means(x: np.ndarray, plan: Plan) -> tuple[np.ndarray, int, int]:
-    """按计划计算窗口均值。
+def plan_means(
+    x: np.ndarray, plan: Plan
+) -> tuple[np.ndarray, int, int]:
+    """按计划计算窗口均值（无限额度兼容封装）。
 
     返回 (均值数组, 走计划的窗口数, 直接计算的窗口数)。
     目标长度 n 小于计划基准长度时，只取前 n-2 行内部索引
     （其索引上界为 n-1，不会越界），两个边界窗口直算。
     """
+    means, plan_windows, direct_windows, _batches = plan_means_batched(
+        x, plan, _UNLIMITED
+    )
+    return means, plan_windows, direct_windows
+
+
+def plan_means_batched(
+    x: np.ndarray, plan: Plan, budget: WorkspaceBudget
+) -> tuple[np.ndarray, int, int, int]:
+    """计划路径的分批实现。
+
+    每批经花式索引把三点像素取成 (b, 3) 的 float64 暂存数组，
+    只对该数组的 nbytes 领用工作区额度。计划自身的整数索引数组
+    是可复用缓存，不计入额度。
+    返回 (均值数组, 计划窗口数, 直算窗口数, 批次数)。
+    """
     n = x.size
     if n == 1:
-        return x.astype(np.float64).copy(), 0, 1
+        return x.astype(np.float64).copy(), 0, 1, 0
     if n == 2:
         m = x.mean()
-        return np.array([m, m], dtype=np.float64), 0, 2
+        return np.array([m, m], dtype=np.float64), 0, 2, 0
 
-    used = plan.interior_indices[: n - 2]
-    if used.size and used.max() >= n:  # 防御性校验，理论不会触发
+    indices = plan.interior_indices[: n - 2]
+    if indices.size and indices.max() >= n:  # 防御性校验，理论不会触发
         raise RuntimeError("shared plan index out of target line range")
-    interior = x[used].mean(axis=1)
-    means = np.concatenate(
-        ([x[:2].mean()], interior, [x[-2:].mean()])
-    )
-    plan_windows = int(used.shape[0])
-    return means, plan_windows, n - plan_windows
+
+    means = np.empty(n, dtype=np.float64)
+    means[0] = x[:2].mean()
+    means[-1] = x[-2:].mean()
+
+    plan_windows = int(indices.shape[0])
+    done = 0
+    batches = 0
+    while done < plan_windows:
+        with budget.lease_rows(plan_windows - done, reacquire=batches > 0) as b:
+            end = done + b
+            triples = x[indices[done:end]]
+            assert triples.nbytes == b * BYTES_PER_ROW
+            means[done + 1 : end + 1] = triples.mean(axis=1)
+            done = end
+            batches += 1
+    return means, plan_windows, n - plan_windows, batches
 
 
 class PlanRegistry:
     """线程安全的取样计划注册表。"""
 
-    def __init__(self) -> None:
+    def __init__(self, budget: WorkspaceBudget | None = None) -> None:
         self._lock = threading.Lock()
         self._plans: dict[int, Plan] = {}
         self._inflight: dict[int, threading.Event] = {}
+        # 计划路径与失败回退直算共用同一份三点像素工作区额度
+        self._budget: WorkspaceBudget = budget or UnlimitedBudget()
         # 模拟参数：生成延迟毫秒、是否模拟失败、相近长度共用容差
         self._delay_ms = 0
         self._fail = False
@@ -119,6 +194,10 @@ class PlanRegistry:
             "fallback": 0,
             "generations_failed": 0,
         }
+
+    @property
+    def budget(self) -> WorkspaceBudget:
+        return self._budget
 
     # ------------------------------------------------------------------ 设置
     def update_settings(
@@ -164,6 +243,7 @@ class PlanRegistry:
                 "plan_lengths": sorted(self._plans),
                 "inflight_lengths": sorted(self._inflight),
                 "stats": dict(self._stats),
+                "workspace": self._budget.snapshot(),
             }
 
     def reset(self) -> None:
@@ -260,11 +340,15 @@ class PlanRegistry:
         n = x.size
         plan, status, shared, base_length = self.acquire(n, sim)
 
+        # 两条路径共用 self._budget：批内三点像素数组的额度由
+        # lease_rows 领用，计算结束或中途报错都会在 __exit__ 归还。
         if plan is None:
-            means = direct_means(x)
+            means, batches = direct_means_batched(x, self._budget)
             plan_windows, direct_windows = 0, n
         else:
-            means, plan_windows, direct_windows = plan_means(x, plan)
+            means, plan_windows, direct_windows, batches = plan_means_batched(
+                x, plan, self._budget
+            )
 
         defects = np.flatnonzero(means < threshold).tolist()
         return {
@@ -276,6 +360,7 @@ class PlanRegistry:
             "window_count": n,
             "plan_windows": plan_windows,
             "direct_windows": direct_windows,
+            "workspace_batches": batches,
             "plan_status": status,
             "shared": shared,
             "base_length": base_length,

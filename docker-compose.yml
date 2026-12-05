@@ -3,6 +3,11 @@ services:
     build: .
     image: line-scan-qc:latest
     container_name: line-scan-qc
+    environment:
+      # 三点像素工作区字节上限（float64 三点一行 = 24 字节）。
+      # 24 字节即最低可用额度：长线按每批一行分批算完，
+      # 短线拿到释放出的额度即可在长线等待期间开算。
+      WORKSPACE_BUDGET_BYTES: "24"
     ports:
       - "8000:8000"
     restart: unless-stopped

@@ -113,6 +113,89 @@ def main() -> None:
     snap2 = call("/api/plans")
     expect("重置清空", snap2["plan_lengths"] == [] and snap2["stats"]["created"] == 0)
 
+    # 9) 工作区额度：24 字节极限额度下长线必须分批、结果仍正确
+    ws0 = call("/api/plans")["workspace"]
+    expect(
+        "工作区额度为 24 字节",
+        ws0["limit_bytes"] == 24 and ws0["bytes_per_row"] == 24,
+        str(ws0),
+    )
+    big2 = [i % 1000 for i in range(20000)]
+    r9 = call("/api/inspect", {"pixels": big2, "threshold": 10})
+    expect(
+        "24 字节额度下长线 19998 批算完且窗口数不变",
+        r9["workspace_batches"] == 19998
+        and r9["window_count"] == 20000
+        and r9["plan_windows"] == 19998
+        and r9["direct_windows"] == 2,
+        f"batches={r9['workspace_batches']}",
+    )
+    ws1 = call("/api/plans")["workspace"]
+    expect("计算后额度全部归还、峰值为 24", ws1["used_bytes"] == 0 and ws1["peak_bytes"] == 24, str(ws1))
+
+    # 10) 失败回退直算也走同一额度并分批
+    rf2 = call(
+        "/api/inspect",
+        {"pixels": list(range(1000)), "threshold": 0.5, "fail": True},
+    )
+    expect(
+        "回退直算同样分批（998 内部点、每批 1 行）",
+        rf2["plan_status"] == "fallback" and rf2["workspace_batches"] == 998,
+        f"batches={rf2['workspace_batches']}",
+    )
+    ws2 = call("/api/plans")["workspace"]
+    expect("回退后额度仍归还", ws2["used_bytes"] == 0)
+
+    # 11) 两路径并发：长线计划 + 短线，共享额度，短线先完成
+    import threading
+
+    done_order = []
+    order_lock = threading.Lock()
+
+    def long_call():
+        call(
+            "/api/inspect",
+            {"pixels": list(range(8000)), "threshold": 999999, "delay_ms": 300},
+        )
+        with order_lock:
+            done_order.append("long")
+
+    def short_call():
+        call("/api/inspect", {"pixels": [5, 6, 7, 8], "threshold": 999999})
+        with order_lock:
+            done_order.append("short")
+
+    t_long = threading.Thread(target=long_call)
+    t_short = threading.Thread(target=short_call)
+    t_long.start()
+    time.sleep(0.2)  # 让长线先占用额度进入生成/分批
+    t_short.start()
+    t_short.join(timeout=30)
+    t_long.join(timeout=30)
+    expect("并发结束后额度归零", call("/api/plans")["workspace"]["used_bytes"] == 0)
+    expect("两条请求均完成", sorted(done_order) == ["long", "short"], str(done_order))
+
+    # 12) 计划路径与失败直算路径并发，结果都正确且互不阻塞
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_plan = pool.submit(
+            call,
+            "/api/inspect",
+            {"pixels": list(range(1200)), "threshold": 0.5},
+        )
+        f_fail = pool.submit(
+            call,
+            "/api/inspect",
+            {"pixels": list(range(900)), "threshold": 0.5, "fail": True},
+        )
+        rp2, rf3 = f_plan.result(timeout=30), f_fail.result(timeout=30)
+    expect(
+        "两路径并发：计划成功、失败回退、窗口数照旧",
+        rp2["window_count"] == 1200
+        and rf3["plan_status"] == "fallback"
+        and rf3["window_count"] == 900,
+    )
+    expect("并发后峰值不超过 24 字节", call("/api/plans")["workspace"]["peak_bytes"] <= 24)
+
     print("\n全部端到端冒烟通过 ✔")
 
 

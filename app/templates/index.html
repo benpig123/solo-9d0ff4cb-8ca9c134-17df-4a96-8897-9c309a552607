@@ -107,6 +107,21 @@
   </p>
 
   <div class="card">
+    <h2>三点像素工作区额度</h2>
+    <dl class="kv">
+      <dt>字节上限</dt><dd><span id="wsLimit">{{ workspace.limit_bytes }}</span> 字节
+        <span class="hint">（一行三点 float64 = {{ workspace.bytes_per_row }} 字节，docker-compose 可配）</span></dd>
+      <dt>当前领用</dt><dd><span id="wsUsed">{{ workspace.used_bytes }}</span> 字节
+        <span class="hint">（等待者 <span id="wsWaiters">{{ workspace.waiter_count }}</span> 个）</span></dd>
+      <dt>启动以来峰值</dt><dd><span id="wsPeak">{{ workspace.peak_bytes }}</span> 字节</dd>
+    </dl>
+    <div class="hint" style="margin-top:6px;">
+      计划路径与生成失败后的直算共用这一份额度；单条线领不下整段时自动分批，
+      计算结束或报错都会归还。卡片每 500ms 自动刷新，并发试跑时可看到领用变化。
+    </div>
+  </div>
+
+  <div class="card">
     <h2>质检输入</h2>
     <label for="pixels">一行像素值（逗号或空白分隔）</label>
     <textarea id="pixels" placeholder="例如：200, 180, 90, 160, 170, 50, 190">200, 180, 90, 160, 170, 50, 190</textarea>
@@ -132,14 +147,24 @@
     <div class="checks">
       <label><input id="fail" type="checkbox"> 模拟本次计划生成失败（仅对需要新建计划的请求生效）</label>
     </div>
-    <button id="run">开始质检</button>
-    <button id="reset" class="secondary" type="button">清空计划与统计</button>
+    <div class="checks">
+      <button id="run" type="button">开始质检</button>
+      <button id="demoLong" class="secondary" type="button">长线试跑（20000 像素，分批）</button>
+      <button id="demoShort" class="secondary" type="button">短线试跑（8 像素）</button>
+      <button id="demoConcurrent" class="secondary" type="button">并发演示：长线 + 失败回退直算</button>
+      <button id="reset" class="secondary" type="button">清空计划与统计</button>
+    </div>
+    <div class="hint" style="margin-top:6px;">
+      「并发演示」同时发出两条请求：一条长线走计划路径，一条开启失败开关走直算路径，
+      二者共用同一份工作区额度，结果分开展示。
+    </div>
   </div>
 
   <div class="card" id="resultCard" style="display:none;">
     <h2>质检结果</h2>
     <div id="errbox" class="errbox"></div>
     <div id="result"></div>
+    <div id="resultExtra"></div>
   </div>
 
   <div class="card">
@@ -180,15 +205,29 @@ function renderResult(r) {
   const defects = r.defect_count
     ? r.defects.join(", ")
     : "无";
-  $("result").innerHTML = `
+  return `
     <dl class="kv">
       <dt>计划状态</dt><dd><span class="badge ${r.plan_status}">${STATUS_TEXT[r.plan_status]}</span> ${sharedNote}</dd>
       <dt>缺陷位置</dt><dd style="color:${r.defect_count ? "#cf222e" : "#1a7f37"};font-weight:600">[${defects}]（共 ${r.defect_count} 个，0 基下标）</dd>
       <dt>实算窗口数</dt><dd>${r.window_count} = 计划窗口 ${r.plan_windows} + 直算窗口 ${r.direct_windows}</dd>
+      <dt>工作区分批</dt><dd>${r.workspace_batches} 批（仅计三点像素 float64 暂存数组，每批领用后即归还）</dd>
       <dt>行长度 / 阈值</dt><dd>${r.length} / ${r.threshold}</dd>
     </dl>
-    <div class="means">各点窗口均值：[${r.means.join(", ")}]</div>`;
+    <div class="means">各点窗口均值：[${r.means.length > 40 ? r.means.slice(0, 40).join(", ") + " …（共 " + r.means.length + " 个）" : r.means.join(", ")}]</div>`;
 }
+
+async function refreshWorkspace() {
+  try {
+    const s = await (await fetch("/api/plans")).json();
+    const w = s.workspace;
+    $("wsLimit").textContent = w.limit_bytes;
+    $("wsUsed").textContent = w.used_bytes;
+    $("wsWaiters").textContent = w.waiter_count;
+    $("wsPeak").textContent = w.peak_bytes;
+  } catch (e) { /* 轮询失败忽略，下一轮再试 */ }
+}
+
+setInterval(refreshWorkspace, 500);
 
 async function refreshPlans() {
   const s = await (await fetch("/api/plans")).json();
@@ -202,41 +241,98 @@ async function refreshPlans() {
     </dl>`;
 }
 
-$("run").addEventListener("click", async () => {
-  const btn = $("run");
-  btn.disabled = true;
-  $("errbox").style.display = "none";
-  try {
-    const body = {
-      pixels: parsePixels($("pixels").value),
-      threshold: Number($("threshold").value),
-      share_tolerance: Number($("tolerance").value),
-    };
-    const delay = $("delay").value.trim();
-    if (delay !== "") body.delay_ms = Number(delay);
-    if ($("fail").checked) body.fail = true;
+function buildBody(overrides = {}) {
+  const body = {
+    pixels: parsePixels($("pixels").value),
+    threshold: Number($("threshold").value),
+    share_tolerance: Number($("tolerance").value),
+  };
+  const delay = $("delay").value.trim();
+  if (delay !== "") body.delay_ms = Number(delay);
+  if ($("fail").checked) body.fail = true;
+  return Object.assign(body, overrides);
+}
 
-    const r = await postJSON("/api/inspect", body);
+function setBusy(busy) {
+  for (const id of ["run", "demoLong", "demoShort", "demoConcurrent"]) {
+    $(id).disabled = busy;
+  }
+}
+
+async function runSingle(overrides = {}) {
+  setBusy(true);
+  $("errbox").style.display = "none";
+  $("resultExtra").innerHTML = "";
+  try {
+    const r = await postJSON("/api/inspect", buildBody(overrides));
     $("resultCard").style.display = "block";
-    renderResult(r);
+    $("result").innerHTML = renderResult(r);
   } catch (e) {
     $("resultCard").style.display = "block";
     $("result").innerHTML = "";
     $("errbox").textContent = "请求失败：" + e.message;
     $("errbox").style.display = "block";
   } finally {
-    btn.disabled = false;
+    setBusy(false);
     refreshPlans();
+    refreshWorkspace();
   }
+}
+
+$("run").addEventListener("click", () => runSingle());
+
+$("demoLong").addEventListener("click", () => {
+  $("pixels").value = Array.from({length: 20000}, (_, i) => i % 1000).join(", ");
+  $("threshold").value = 10;
+  runSingle();
+});
+
+$("demoShort").addEventListener("click", () => {
+  $("pixels").value = "200, 180, 90, 160, 170, 50, 190, 80";
+  $("threshold").value = 120;
+  runSingle();
+});
+
+$("demoConcurrent").addEventListener("click", async () => {
+  // 两条路径同时试跑、共用一份工作区额度：
+  //  - 长线（20000 像素）走计划路径；
+  //  - 另一条新长度开启失败开关，回退直算。
+  setBusy(true);
+  $("errbox").style.display = "none";
+  $("result").innerHTML = "";
+  $("resultExtra").innerHTML = "";
+  const longPixels = Array.from({length: 20000}, (_, i) => i % 1000);
+  const failPixels = Array.from({length: 4096}, (_, i) => (i * 7) % 256);
+  const tasks = [
+    postJSON("/api/inspect", {
+      pixels: longPixels, threshold: 10, share_tolerance: Number($("tolerance").value),
+    }).then((r) => ["长线（计划路径，20000 像素）", r]).catch((e) => ["长线（计划路径）", {error: e.message}]),
+    postJSON("/api/inspect", {
+      pixels: failPixels, threshold: 120, fail: true,
+    }).then((r) => ["失败回退直算（4096 像素）", r]).catch((e) => ["失败回退直算", {error: e.message}]),
+  ];
+  const outcomes = await Promise.all(tasks);
+  $("resultCard").style.display = "block";
+  $("result").innerHTML = outcomes[0][1].error
+    ? `<div class="errbox" style="display:block;">${outcomes[0][0]}：${outcomes[0][1].error}</div>`
+    : `<h2 style="font-size:14px;margin:0 0 8px;">${outcomes[0][0]}</h2>` + renderResult(outcomes[0][1]);
+  $("resultExtra").innerHTML = outcomes[1][1].error
+    ? `<div class="errbox" style="display:block;">${outcomes[1][0]}：${outcomes[1][1].error}</div>`
+    : `<h2 style="font-size:14px;margin:16px 0 8px;">${outcomes[1][0]}</h2>` + renderResult(outcomes[1][1]);
+  setBusy(false);
+  refreshPlans();
+  refreshWorkspace();
 });
 
 $("reset").addEventListener("click", async () => {
   await postJSON("/api/reset", {});
   $("resultCard").style.display = "none";
   refreshPlans();
+  refreshWorkspace();
 });
 
 refreshPlans();
+refreshWorkspace();
 </script>
 </body>
 </html>

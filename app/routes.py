@@ -2,14 +2,37 @@
 
 from __future__ import annotations
 
+import os
 import threading
 
 import numpy as np
 from flask import Flask, jsonify, render_template, request
 
+from .budget import WorkspaceBudget
 from .planner import PlanRegistry
 
-registry = PlanRegistry()
+
+def _build_registry() -> PlanRegistry:
+    """按环境变量 WORKSPACE_BUDGET_BYTES 构建共享工作区额度。
+
+    未配置时给一个足够大的默认额度；配置值低于一行（24 字节）
+    时直接报错，避免服务以不可用状态启动。
+    """
+    raw = os.environ.get("WORKSPACE_BUDGET_BYTES")
+    if raw is None or str(raw).strip() == "":
+        budget = WorkspaceBudget(64 * 1024 * 1024)
+    else:
+        try:
+            limit = int(raw)
+        except ValueError as exc:
+            raise ValueError(
+                "WORKSPACE_BUDGET_BYTES 必须是整数（字节）"
+            ) from exc
+        budget = WorkspaceBudget(limit)
+    return PlanRegistry(budget=budget)
+
+
+registry = _build_registry()
 
 
 def create_app() -> Flask:
@@ -17,7 +40,12 @@ def create_app() -> Flask:
 
     @app.get("/")
     def index():
-        return render_template("index.html", settings=registry.snapshot()["settings"])
+        snap = registry.snapshot()
+        return render_template(
+            "index.html",
+            settings=snap["settings"],
+            workspace=snap["workspace"],
+        )
 
     @app.post("/api/inspect")
     def inspect():
